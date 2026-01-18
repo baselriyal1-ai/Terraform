@@ -1,0 +1,104 @@
+provider "aws" {
+  region = var.aws_region
+}
+
+data "aws_caller_identity" "current" {}
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 5.0"
+
+  name = var.name
+  cidr = var.vpc_cidr
+
+  azs             = slice(data.aws_availability_zones.available.names, 0, 2)
+  public_subnets  = var.public_subnets
+  private_subnets = var.private_subnets
+
+  enable_nat_gateway     = true
+  single_nat_gateway     = true
+  enable_dns_hostnames   = true
+  enable_dns_support     = true
+
+  enable_flow_log                         = true
+  create_flow_log_cloudwatch_log_group    = true
+  create_flow_log_cloudwatch_iam_role     = true
+  flow_log_cloudwatch_log_group_retention_in_days = 14
+
+  tags = local.tags
+}
+
+data "aws_availability_zones" "available" {}
+
+# Security group: allow only HTTPS egress, no ingress (SSM used)
+resource "aws_security_group" "workload" {
+  name        = "${var.name}-workload-sg"
+  description = "Workload SG: no inbound; tight outbound"
+  vpc_id      = module.vpc.vpc_id
+
+  # No ingress rules on purpose (SSM Session Manager)
+  egress {
+    description = "HTTPS egress only"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = local.tags
+}
+
+# IAM role for SSM
+data "aws_iam_policy_document" "ec2_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ssm_role" {
+  name               = "${var.name}-ssm-role"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  tags               = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "ssm_core" {
+  role       = aws_iam_role.ssm_role.name
+  policy_arn  = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "ssm_profile" {
+  name = "${var.name}-ssm-profile"
+  role = aws_iam_role.ssm_role.name
+}
+
+# Latest Amazon Linux 2023
+data "aws_ami" "al2023" {
+  most_recent = true
+  owners      = ["amazon"]
+
+  filter {
+    name   = "name"
+    values = ["al2023-ami-*-x86_64"]
+  }
+}
+
+resource "aws_instance" "private_ec2" {
+  ami                         = data.aws_ami.al2023.id
+  instance_type               = var.instance_type
+  subnet_id                   = module.vpc.private_subnets[0]
+  vpc_security_group_ids      = [aws_security_group.workload.id]
+  iam_instance_profile        = aws_iam_instance_profile.ssm_profile.name
+  associate_public_ip_address = false
+
+  metadata_options {
+    http_tokens = "required" # IMDSv2
+  }
+
+  tags = merge(local.tags, {
+    Name = "${var.name}-private-ec2"
+  })
+}
